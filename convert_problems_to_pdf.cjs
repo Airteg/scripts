@@ -9,9 +9,11 @@
 //
 // Collection («збірник») = one more PDF assembled from the same .md files:
 // index.md as the table of contents, then every file from a new page
-// (e.g. PDF\Електродинаміка_Z01-Z87.pdf). It is built only when no file names are given.
+// named <folder>_<first file>-<last file>.pdf, e.g. PDF\md_problems_Z01-Z87.pdf.
+// It is built only when no file names are given.
 //
 //   --no-collection   do not build the collection
+//   --name "Назва"    name of the collection file instead of <folder>_<first>-<last>
 //   --missing         skip every PDF that already exists in PDF\ (nothing is overwritten)
 //   --check           only check the layout, write nothing
 //
@@ -158,10 +160,14 @@ function decodeHtml(text) {
     .replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 }
 
-// KaTeX quirks: "·" inside \text{} is turned into the math-only \cdotp and fails, so it is
+// KaTeX quirks (fixed in newer KaTeX, kept for 0.16): "·" inside \text{} is turned into the math-only \cdotp and fails, so it is
 // written as a plain character there; Cyrillic letters directly in math mode are allowed
 // (strict: 'ignore'); "No character metrics" notices about such characters are not printed.
 function renderTex(katex, tex, displayMode) {
+  // KaTeX 0.16 fails on a superscript/subscript right after a spacing command
+  // (3\,^2P_{1/2}: "Got group of unknown type 'internal'"); an empty group {} as the base fixes it.
+  tex = tex.replace(/(\\(?:[,:;!>]|quad|qquad|enspace|thinspace|medspace|thickspace|negthinspace|hspace\s*\{[^{}]*\}))(\s*)(?=[\^_])/g,
+    (_, space, blank) => space + blank + '{}');
   tex = tex.replace(/(\\text[a-z]*\s*\{)((?:[^{}]|\{[^{}]*\})*)\}/g,
     (_, open, body) => open + body.replace(/·/g, '\\char"00B7{}') + '}');
   const warn = console.warn;
@@ -187,10 +193,15 @@ function renderMarkdown(tools, file, ctx) {
     } catch (error) {
       throw Error(path.basename(file) + ' line ' + md.slice(0, offset).split('\n').length + ': ' + error.message);
     }
-    return displayMode ? '\n\n<div class="display">' + token + '</div>\n\n' : token;
+    // keep the indent of a $$ block that sits inside a list item, or the text after it becomes a code block
+    const before = md.slice(md.lastIndexOf('\n', offset - 1) + 1, offset);
+    const indent = /^[ \t]*$/.test(before) ? before : '';
+    return displayMode ? '\n\n' + indent + '<div class="display">' + token + '</div>\n\n' : token;
   });
   let html = marked.parse(prepared).replace(/ZFORMULAZ(\d+)ZENDZ/g, (_, n) => ctx.formulas[Number(n)]);
+  let images = 0;
   html = html.replace(/<img\s[^>]*>/g, tag => {
+    images++;
     const src = decodeHtml((tag.match(/\ssrc="([^"]*)"/) || [])[1] || '');
     const alt = decodeHtml((tag.match(/\salt="([^"]*)"/) || [])[1] || '');
     const target = path.resolve(dir, decodeURIComponent(src.split(/[?#]/)[0]));
@@ -198,8 +209,7 @@ function renderMarkdown(tools, file, ctx) {
     if (/\.svg$/i.test(target)) return inlineSvg(target, alt);
     return '<img alt="' + alt.replace(/"/g, '&quot;') + '" src="' + pathToFileURL(target).href + '">';
   });
-  return { html, formulas: ctx.formulas.length - start,
-    images: [...md.matchAll(/!\[[^\]]*\]\([^)]+\)/g)].length };
+  return { html, formulas: ctx.formulas.length - start, images };
 }
 
 function htmlDocument(title, body, katexCss) {
@@ -270,6 +280,18 @@ async function writePdf(page, file, label) {
 
 async function main() {
   const args = process.argv.slice(2);
+  // --name "Назва" or --name=Назва: the collection file name
+  let customName = null;
+  for (let i = 0; i < args.length; i++) {
+    const match = args[i].match(/^--name(?:=(.*))?$/);
+    if (!match) continue;
+    const value = match[1] !== undefined ? match[1] : args[i + 1];
+    if (!value || (match[1] === undefined && value.startsWith('--'))) throw Error('--name needs a value: --name "Назва збірника"');
+    if (/[\\/:*?"<>|]/.test(value)) throw Error('--name must not contain \\ / : * ? " < > |');
+    customName = value.trim().replace(/\.pdf$/i, '') + '.pdf';
+    args.splice(i, match[1] !== undefined ? 1 : 2);
+    i--;
+  }
   const flags = new Set(args.filter(arg => arg.startsWith('--')));
   const known = ['--check', '--no-collection', '--missing'];
   const unknown = [...flags].filter(flag => !known.includes(flag));
@@ -289,7 +311,8 @@ async function main() {
   if (!all.length) throw Error('No .md files in ' + SOURCE + ' — run the script from the folder with the .md files.');
   const code = name => name.replace(/\.md$/i, '');
   const exists = pdf => flags.has('--missing') && fs.existsSync(path.join(OUTPUT, pdf));
-  const bookName = 'Електродинаміка_' + code(chapters[0] || '') + '-' + code(chapters[chapters.length - 1] || '') + '.pdf';
+  const bookName = customName || path.basename(SOURCE) + '_' + code(chapters[0] || '') + '-' +
+    code(chapters[chapters.length - 1] || '') + '.pdf';
   const skipped = [];
   const names = (requested.length ? requested : chapters.concat(all.filter(isIndex)))
     .filter(name => exists(code(name) + '.pdf') ? (skipped.push(code(name) + '.pdf'), false) : true);
